@@ -1,5 +1,5 @@
 import { KeyDiffCache } from "@/utils/cache/key-diff.cache";
-import { printerEvents, PrintersDeletedEvent } from "@/constants/event.constants";
+import { printerEvents, PrintersDeletedEvent, printQueueEvents, PrinterReadyEvent } from "@/constants/event.constants";
 import EventEmitter2 from "eventemitter2";
 import { WsMessage, messages, type OctoPrintEventDto } from "@/services/octoprint/dto/octoprint-event.dto";
 import { MR_WsMessage, type MoonrakerEventDto } from "@/services/moonraker/constants/moonraker-event.dto";
@@ -22,6 +22,7 @@ export type PrinterEventsCacheDto = Record<WsMessageWithoutEventAndPlugin, any>;
 
 export class PrinterEventsCache extends KeyDiffCache<PrinterEventsCacheDto> {
   private readonly logger: LoggerService;
+  private readonly prusaLinkReadyByPrinterId = new Map<number, boolean>();
 
   constructor(
     private readonly eventEmitter2: EventEmitter2,
@@ -100,6 +101,7 @@ export class PrinterEventsCache extends KeyDiffCache<PrinterEventsCacheDto> {
   }
 
   private async handlePrintersDeleted(event: PrintersDeletedEvent) {
+    event.printerIds.forEach((printerId) => this.prusaLinkReadyByPrinterId.delete(printerId));
     await this.deleteKeysBatch(event.printerIds);
   }
 
@@ -234,10 +236,12 @@ export class PrinterEventsCache extends KeyDiffCache<PrinterEventsCacheDto> {
     if (e.event === messages.current) {
       await this.setEvent(printerId, messages.current, e.payload);
       const payload = e.payload as any;
-      const state = payload?.state;
+      const state = this.getPrusaLinkState(payload);
       const filename = payload?.job?.file?.path ?? payload?.job?.file?.display;
       const completion = payload?.progress?.completion;
-      if (state === "Printing" && filename) {
+      await this.updatePrusaLinkReadyState(printerId, state);
+
+      if (state === "PRINTING" && filename) {
         const printerName = await this.getPrinterName(printerId);
         const job = await this.printJobService.markStarted(printerId, filename, printerName);
 
@@ -254,16 +258,39 @@ export class PrinterEventsCache extends KeyDiffCache<PrinterEventsCacheDto> {
       if (typeof completion === "number" && filename) {
         await this.printJobService.markProgress(printerId, filename, completion);
       }
-      // PrusaLink states: "Printing", "Finished", "Stopped", "Error", "Operational", "Ready"
-      if (state === "Finished" && filename) {
+      // PrusaLink states: PRINTING, FINISHED, STOPPED, ERROR, OPERATIONAL, READY
+      if (state === "FINISHED" && filename) {
         const job = await this.printJobService.markFinished(printerId, filename);
         // Update printer thumbnail from completed job
         if (job) {
           await this.printerThumbnailCache.handleJobCompleted(printerId, job.id);
         }
-      } else if (["Stopped", "Error"].includes(state) && filename) {
+      } else if (state && ["STOPPED", "ERROR"].includes(state) && filename) {
         await this.printJobService.markFailed(printerId, filename, state);
       }
+    }
+  }
+
+  private getPrusaLinkState(payload: any): string | undefined {
+    const state = payload?.state;
+    const stateText = typeof state === "string" ? state : state?.text;
+    return typeof stateText === "string" ? stateText.toUpperCase() : undefined;
+  }
+
+  private async updatePrusaLinkReadyState(printerId: number, state: string | undefined): Promise<void> {
+    if (!state) {
+      return;
+    }
+
+    const ready = state === "READY";
+    const previousReady = this.prusaLinkReadyByPrinterId.get(printerId);
+    this.prusaLinkReadyByPrinterId.set(printerId, ready);
+
+    // Use the first poll only as a baseline so a server restart cannot start a queued print.
+    if (previousReady === false && ready) {
+      await this.eventEmitter2.emitAsync(printQueueEvents.printerReady, {
+        printerId,
+      } satisfies PrinterReadyEvent);
     }
   }
 

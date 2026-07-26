@@ -11,6 +11,7 @@ import { PrinterSocketStore } from "@/state/printer-socket.store";
 import { SOCKET_STATE } from "@/shared/dtos/socket-state.type";
 import { API_STATE } from "@/shared/dtos/api-state.type";
 import { captureException } from "@sentry/node";
+import { printQueueEvents, PrinterReadyEvent } from "@/constants/event.constants";
 
 export interface QueuedJob {
   id: number;
@@ -48,6 +49,7 @@ export class PrintQueueService implements IPrintQueueService {
   printerRepository: Repository<Printer>;
   eventEmitter2: EventEmitter2;
   private readonly logger: LoggerService;
+  private readonly printersProcessingReadyEvent = new Set<number>();
 
   constructor(
     loggerFactory: ILoggerFactory,
@@ -82,6 +84,12 @@ export class PrintQueueService implements IPrintQueueService {
           captureException(error);
         });
       },
+    );
+    this.eventEmitter2.on(printQueueEvents.printerReady, (event: PrinterReadyEvent) =>
+      this.handlePrinterReady(event.printerId).catch((error) => {
+        this.logger.error(`Failed to process Ready state for printer ${event.printerId}`, error);
+        captureException(error);
+      }),
     );
   }
 
@@ -255,6 +263,35 @@ export class PrintQueueService implements IPrintQueueService {
     });
 
     return nextJob;
+  }
+
+  private async handlePrinterReady(printerId: number): Promise<void> {
+    if (this.printersProcessingReadyEvent.has(printerId)) {
+      this.logger.debug(`Printer ${printerId} already has a Ready event in progress`);
+      return;
+    }
+
+    this.printersProcessingReadyEvent.add(printerId);
+    try {
+      const activeJob = await this.printJobRepository.findOne({
+        where: { printerId, status: "PRINTING" },
+      });
+      if (activeJob) {
+        this.logger.log(`Printer ${printerId} became Ready while job ${activeJob.id} is still active`);
+        return;
+      }
+
+      const nextJob = await this.getNextInQueue(printerId);
+      if (!nextJob) {
+        this.logger.log(`Printer ${printerId} became Ready with no queued jobs`);
+        return;
+      }
+
+      this.logger.log(`Printer ${printerId} became Ready; submitting queued job ${nextJob.id}`);
+      await this.submitToPrinter(printerId, nextJob.id);
+    } finally {
+      this.printersProcessingReadyEvent.delete(printerId);
+    }
   }
 
   private ensurePrinterAssignment(job: PrintJob, printerId: number): void {

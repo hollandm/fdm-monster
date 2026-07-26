@@ -1,5 +1,5 @@
 import { setupTestApp } from "../test-server";
-import { createTestPrinter } from "./test-data/create-printer";
+import { createTestPrinter, createTestPrusaLinkPrinter } from "./test-data/create-printer";
 import { DITokens } from "@/container.tokens";
 import { PrintJobService } from "@/services/orm/print-job.service";
 import { PrintQueueService } from "@/services/print-queue.service";
@@ -7,18 +7,26 @@ import { FileStorageService } from "@/services/file-storage.service";
 import { AppConstants } from "@/server.constants";
 import { asValue } from "awilix";
 import { Readable } from "node:stream";
+import EventEmitter2 from "eventemitter2";
+import { PrusaLinkType } from "@/services/printer-api.interface";
+import { prusaLinkEvent } from "@/services/prusa-link/constants/prusalink.constants";
+import { PrinterEventsCache } from "@/state/printer-events.cache";
+import { printQueueEvents } from "@/constants/event.constants";
 
 describe("PrintQueueController", () => {
   let testRequest: any;
   let printJobService: PrintJobService;
   let printQueueService: PrintQueueService;
   let fileStorageService: FileStorageService;
+  let eventEmitter2: EventEmitter2;
+  let mockUploadFile: ReturnType<typeof vi.fn>;
   const baseRoute = `${AppConstants.apiRoute}/print-queue`;
 
   beforeAll(async () => {
     // Mock printer API factory to prevent actual file uploads
+    mockUploadFile = vi.fn().mockResolvedValue(undefined);
     const mockPrinterApi = {
-      uploadFile: vi.fn().mockResolvedValue(undefined),
+      uploadFile: mockUploadFile,
     };
     const mockPrinterApiFactory = {
       getById: vi.fn().mockReturnValue(mockPrinterApi),
@@ -48,7 +56,60 @@ describe("PrintQueueController", () => {
     printJobService = container.resolve<PrintJobService>(DITokens.printJobService);
     printQueueService = container.resolve<PrintQueueService>(DITokens.printQueueService);
     fileStorageService = container.resolve<FileStorageService>(DITokens.fileStorageService);
+    eventEmitter2 = container.resolve<EventEmitter2>(DITokens.eventEmitter2);
+    container.resolve<PrinterEventsCache>(DITokens.printerEventsCache);
   });
+
+  afterEach(() => {
+    mockUploadFile.mockReset();
+    mockUploadFile.mockResolvedValue(undefined);
+  });
+
+  async function createQueuedJob(printerId: number, fileName: string) {
+    const job = await printJobService.createPendingJob(printerId, fileName, {
+      fileName,
+      fileFormat: "gcode",
+      gcodePrintTimeSeconds: null,
+      nozzleDiameterMm: null,
+      filamentDiameterMm: null,
+      filamentDensityGramsCm3: null,
+      filamentUsedMm: null,
+      filamentUsedCm3: null,
+      filamentUsedGrams: null,
+      totalFilamentUsedGrams: null,
+      layerHeight: null,
+      firstLayerHeight: null,
+      bedTemperature: null,
+      nozzleTemperature: null,
+      fillDensity: null,
+      filamentType: null,
+      printerModel: null,
+      slicerVersion: null,
+      maxLayerZ: null,
+      totalLayers: null,
+    });
+    job.fileStorageId = "mock-file-storage-id";
+    await printJobService.printJobRepository.save(job);
+    await printQueueService.addToQueue(printerId, job.id);
+    return job;
+  }
+
+  async function emitPrusaLinkState(printerId: number, state: string, fileName?: string) {
+    await eventEmitter2.emitAsync(prusaLinkEvent("current"), {
+      event: "current",
+      printerId,
+      printerType: PrusaLinkType,
+      payload: {
+        state: {
+          text: state,
+          flags: {
+            ready: state.toUpperCase() === "READY",
+          },
+        },
+        job: fileName ? { file: { path: fileName } } : undefined,
+      },
+    });
+  }
 
   describe("GET /print-queue - Global Queue", () => {
     it("should return paginated global queue", async () => {
@@ -594,6 +655,91 @@ describe("PrintQueueController", () => {
 
       expect(res.status).toBe(400);
       expect(res.text).toContain("Invalid number: printerId");
+    });
+  });
+
+  describe("PrusaLink Ready queue advancement", () => {
+    it("should not submit a queued job when the initial observed state is Ready", async () => {
+      const printer = await createTestPrusaLinkPrinter(testRequest);
+      const job = await createQueuedJob(printer.id, "test-initial-ready.gcode");
+
+      await emitPrusaLinkState(printer.id, "READY");
+
+      expect(mockUploadFile).not.toHaveBeenCalled();
+      const queuedJob = await printJobService.printJobRepository.findOne({ where: { id: job.id } });
+      expect(queuedJob?.status).toBe("QUEUED");
+    });
+
+    it("should submit the next queued job when the printer transitions to Ready", async () => {
+      const printer = await createTestPrusaLinkPrinter(testRequest);
+      const completedJob = await createQueuedJob(printer.id, "test-completed-before-ready.gcode");
+      await printQueueService.removeFromQueue(completedJob.id);
+      completedJob.status = "PRINTING";
+      completedJob.startedAt = new Date();
+      await printJobService.printJobRepository.save(completedJob);
+      const nextJob = await createQueuedJob(printer.id, "test-ready-transition.gcode");
+
+      await emitPrusaLinkState(printer.id, "FINISHED", completedJob.fileName);
+      await emitPrusaLinkState(printer.id, "READY");
+
+      expect(mockUploadFile).toHaveBeenCalledTimes(1);
+      const finishedJob = await printJobService.printJobRepository.findOne({ where: { id: completedJob.id } });
+      const submittedJob = await printJobService.printJobRepository.findOne({ where: { id: nextJob.id } });
+      expect(finishedJob?.status).toBe("COMPLETED");
+      expect(submittedJob?.status).toBe("PRINTING");
+    });
+
+    it("should ignore repeated Ready polls", async () => {
+      const printer = await createTestPrusaLinkPrinter(testRequest);
+      await createQueuedJob(printer.id, "test-repeated-ready.gcode");
+
+      await emitPrusaLinkState(printer.id, "FINISHED");
+      await emitPrusaLinkState(printer.id, "READY");
+      await emitPrusaLinkState(printer.id, "READY");
+
+      expect(mockUploadFile).toHaveBeenCalledTimes(1);
+    });
+
+    it("should not submit when the printer becomes Ready with an empty queue", async () => {
+      const printer = await createTestPrusaLinkPrinter(testRequest);
+
+      await emitPrusaLinkState(printer.id, "FINISHED");
+      await emitPrusaLinkState(printer.id, "READY");
+
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it("should not submit another queued job while a print is active", async () => {
+      const printer = await createTestPrusaLinkPrinter(testRequest);
+      const activeJob = await createQueuedJob(printer.id, "test-active-print.gcode");
+      await printQueueService.removeFromQueue(activeJob.id);
+      activeJob.status = "PRINTING";
+      await printJobService.printJobRepository.save(activeJob);
+      const queuedJob = await createQueuedJob(printer.id, "test-waiting-print.gcode");
+
+      await emitPrusaLinkState(printer.id, "FINISHED");
+      await emitPrusaLinkState(printer.id, "READY");
+
+      expect(mockUploadFile).not.toHaveBeenCalled();
+      const waitingJob = await printJobService.printJobRepository.findOne({ where: { id: queuedJob.id } });
+      expect(waitingJob?.status).toBe("QUEUED");
+    });
+
+    it("should process concurrent Ready events only once per printer", async () => {
+      const printer = await createTestPrusaLinkPrinter(testRequest);
+      const firstJob = await createQueuedJob(printer.id, "test-concurrent-ready-first.gcode");
+      const secondJob = await createQueuedJob(printer.id, "test-concurrent-ready-second.gcode");
+
+      await Promise.all([
+        eventEmitter2.emitAsync(printQueueEvents.printerReady, { printerId: printer.id }),
+        eventEmitter2.emitAsync(printQueueEvents.printerReady, { printerId: printer.id }),
+      ]);
+
+      expect(mockUploadFile).toHaveBeenCalledTimes(1);
+      const submittedJob = await printJobService.printJobRepository.findOne({ where: { id: firstJob.id } });
+      const waitingJob = await printJobService.printJobRepository.findOne({ where: { id: secondJob.id } });
+      expect(submittedJob?.status).toBe("PRINTING");
+      expect(waitingJob?.status).toBe("QUEUED");
     });
   });
 

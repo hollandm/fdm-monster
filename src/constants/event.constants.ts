@@ -16,6 +16,14 @@ export const printerEvents = {
   batchPrinterCreated: "batchPrinterCreated",
 };
 
+export const printQueueEvents = {
+  printerReady: "printQueue.printerReady",
+};
+
+export interface PrinterReadyEvent {
+  printerId: number;
+}
+
 export interface PrinterCreatedEvent {
   printer: Printer;
 }

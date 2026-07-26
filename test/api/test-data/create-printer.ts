@@ -1,7 +1,7 @@
 import { AppConstants } from "@/server.constants";
 import { expectOkResponse } from "../../extensions";
 import { Test } from "supertest";
-import { BambuType, OctoprintType } from "@/services/printer-api.interface";
+import { BambuType, OctoprintType, PrusaLinkType } from "@/services/printer-api.interface";
 import TestAgent from "supertest/lib/agent";
 import { PrinterDto } from "@/services/interfaces/printer.dto";
 
@@ -27,6 +27,18 @@ export async function createTestBambuPrinter(request: TestAgent<Test>, enabled =
     password: "12345678",
     enabled,
     name: "testBambuPrinter 123",
+  });
+  return expectOkResponse(createResponse, { enabled, id: expect.anything() });
+}
+
+export async function createTestPrusaLinkPrinter(request: TestAgent<Test>, enabled = false): Promise<PrinterDto> {
+  const createResponse = await request.post(printerRoute).query("forceSave=true").send({
+    printerURL: "http://192.168.1.101",
+    printerType: PrusaLinkType,
+    username: "maker",
+    password: "test-only",
+    enabled,
+    name: "testPrusaLinkPrinter 123",
   });
   return expectOkResponse(createResponse, { enabled, id: expect.anything() });
 }
